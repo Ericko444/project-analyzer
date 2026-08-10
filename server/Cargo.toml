@@ -7,3 +7,5 @@ edition = "2024"
 analyzer-core = { path = "../core" }
 axum.workspace = true
 tokio.workspace = true
+serde = { version = "1.0.229", features = ["derive"] }
+url = "2.5.8"
