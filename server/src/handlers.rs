@@ -8,9 +8,8 @@ use analyzer_core::{
     RepositoryUrlRequest,
     RepositoryPreviewResponse,
     RepositoryFetchResponse,
-    GitHubReadmeResponse,
-    GitHubRepositoryResponse
 };
+use crate::github::{GitHubClient, GitHubError};
 
 type ApiError = (StatusCode, Json<ErrorResponse>);
 
@@ -86,98 +85,18 @@ pub async fn fetch_repository(
     let owner = segments[0];
     let name = segments[1].trim_end_matches(".git");
 
-    let client = reqwest::Client::new();
+    let client = GitHubClient::new();
 
-    let repository_url =
-        format!("https://api.github.com/repos/{owner}/{name}");
-
-    let repository_response = client
-        .get(repository_url)
-        .header(
-            reqwest::header::USER_AGENT,
-            "open-source-project-analyzer",
-        )
-        .send()
+    let repository = client
+        .fetch_repository(owner, name)
         .await
-        .map_err(|_| {
-            external_service_error(
-                "Failed to connect to the GitHub API",
-            )
-        })?;
+        .map_err(github_error_to_api_error)?;
 
-    if repository_response.status()
-        == reqwest::StatusCode::NOT_FOUND
-    {
-        return Err((
-            StatusCode::NOT_FOUND,
-            Json(ErrorResponse {
-                error: "GitHub repository not found".to_string(),
-            }),
-        ));
-    }
-
-    if !repository_response.status().is_success() {
-        return Err(external_service_error(
-            "GitHub API returned an error",
-        ));
-    }
-
-    let repository = repository_response
-        .json::<GitHubRepositoryResponse>()
+    let readme = client
+        .fetch_readme(owner, name)
         .await
-        .map_err(|_| {
-            external_service_error(
-                "Failed to parse the GitHub response",
-            )
-        })?;
-
-    let readme_url = format!(
-        "https://api.github.com/repos/{owner}/{name}/readme"
-    );
-
-    let readme_response = client
-        .get(readme_url)
-        .header(
-            reqwest::header::USER_AGENT,
-            "open-source-project-analyzer",
-        )
-        .send()
-        .await
-        .map_err(|_| {
-            external_service_error(
-                "Failed to fetch the repository README",
-            )
-        })?;
-
-    let readme = if readme_response.status().is_success() {
-        let readme_metadata = readme_response
-            .json::<GitHubReadmeResponse>()
-            .await
-            .map_err(|_| {
-                external_service_error(
-                    "Failed to parse the README response",
-                )
-            })?;
-
-        client
-            .get(readme_metadata.download_url)
-            .send()
-            .await
-            .map_err(|_| {
-                external_service_error(
-                    "Failed to download the README",
-                )
-            })?
-            .text()
-            .await
-            .map_err(|_| {
-                external_service_error(
-                    "Failed to read the README",
-                )
-            })?
-    } else {
-        String::new()
-    };
+        .map_err(github_error_to_api_error)?
+        .unwrap_or_default();
 
     let license = repository
         .license
@@ -215,6 +134,20 @@ fn external_service_error(message: &str) -> ApiError {
             error: message.to_string(),
         }),
     )
+}
+
+fn github_error_to_api_error(error: GitHubError) -> ApiError {
+    match error {
+        GitHubError::NotFound => (
+            StatusCode::NOT_FOUND,
+            Json(ErrorResponse {
+                error: "GitHub repository not found".to_string(),
+            }),
+        ),
+        GitHubError::RequestFailed(message) | GitHubError::ParseFailed(message) => {
+            external_service_error(message)
+        }
+    }
 }
 
 

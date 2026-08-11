@@ -52,7 +52,8 @@ pub struct GitHubRepositoryResponse {
 
 #[derive(Debug, Deserialize)]
 pub struct GitHubReadmeResponse {
-    pub download_url: String,
+    pub content: String,
+    pub encoding: String,
 }
 
 #[derive(Debug, Serialize)]
