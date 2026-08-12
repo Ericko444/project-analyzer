@@ -2,7 +2,7 @@ mod models;
 pub mod scoring;
 
 pub use models::{
-    ErrorResponse, GitHubReadmeResponse, GitHubRepositoryResponse, RepositoryFetchResponse,
+    ErrorResponse, GitHubContentResponse, GitHubRepositoryResponse, RepositoryFetchResponse,
     RepositoryPreviewResponse, RepositorySnapshot, RepositoryUrlRequest, Score,
 };
 

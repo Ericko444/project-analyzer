@@ -1,7 +1,13 @@
 use base64::{engine::general_purpose::STANDARD, Engine};
-use analyzer_core::{GitHubReadmeResponse, GitHubRepositoryResponse};
+use analyzer_core::{GitHubContentResponse, GitHubRepositoryResponse};
 
 const USER_AGENT: &str = "open-source-project-analyzer";
+
+/// Locations GitHub itself recognizes as a repo's CONTRIBUTING file — tried
+/// in this order, first match wins. See the resolved "CONTRIBUTING.md fetch
+/// strategy" open question in docs/specs/project-analyzer.md.
+const CONTRIBUTING_CANDIDATE_PATHS: [&str; 3] =
+    ["CONTRIBUTING.md", ".github/CONTRIBUTING.md", "docs/CONTRIBUTING.md"];
 
 #[derive(Debug)]
 pub enum GitHubError {
@@ -72,28 +78,79 @@ impl GitHubClient {
         }
 
         let metadata = response
-            .json::<GitHubReadmeResponse>()
+            .json::<GitHubContentResponse>()
             .await
             .map_err(|_| GitHubError::ParseFailed("Failed to parse the README response"))?;
 
-        decode_readme_content(&metadata.content).map(Some)
+        decode_base64_content(&metadata.content).map(Some)
+    }
+
+    /// Tries each of `CONTRIBUTING_CANDIDATE_PATHS` in order, returning the
+    /// first one found. Returns `Ok(None)` if none exist — a repo without a
+    /// CONTRIBUTING file is a normal case, not an error.
+    pub async fn fetch_contributing(
+        &self,
+        owner: &str,
+        name: &str,
+    ) -> Result<Option<String>, GitHubError> {
+        for path in CONTRIBUTING_CANDIDATE_PATHS {
+            if let Some(content) = self.fetch_contents_file(owner, name, path).await? {
+                return Ok(Some(content));
+            }
+        }
+
+        Ok(None)
+    }
+
+    /// Fetches a single file via GitHub's generic `/contents/{path}`
+    /// endpoint. Returns `Ok(None)` for any non-success status (typically a
+    /// 404, meaning the file doesn't exist at this path) rather than
+    /// erroring, matching `fetch_readme`'s "missing is not a failure"
+    /// contract.
+    async fn fetch_contents_file(
+        &self,
+        owner: &str,
+        name: &str,
+        path: &str,
+    ) -> Result<Option<String>, GitHubError> {
+        let url = format!("https://api.github.com/repos/{owner}/{name}/contents/{path}");
+
+        let response = self
+            .http
+            .get(url)
+            .header(reqwest::header::USER_AGENT, USER_AGENT)
+            .send()
+            .await
+            .map_err(|_| GitHubError::RequestFailed("Failed to fetch repository contents"))?;
+
+        if !response.status().is_success() {
+            return Ok(None);
+        }
+
+        let metadata = response
+            .json::<GitHubContentResponse>()
+            .await
+            .map_err(|_| GitHubError::ParseFailed("Failed to parse the contents response"))?;
+
+        decode_base64_content(&metadata.content).map(Some)
     }
 }
 
-/// GitHub's `/readme` API returns content as base64 wrapped at ~60 chars per
-/// line. Decoding the raw `download_url` instead (as this used to) returns
-/// the literal symlink target text for repos where README.md is a symlink
-/// (e.g. tokio-rs/axum), since raw.githubusercontent.com doesn't resolve
-/// symlinks. Decoding the API's own `content` field sidesteps that.
-fn decode_readme_content(content: &str) -> Result<String, GitHubError> {
+/// GitHub's content-bearing APIs (`/readme`, `/contents/{path}`) return
+/// content as base64 wrapped at ~60 chars per line. Decoding the raw
+/// `download_url` instead (as this used to, for the README) returns the
+/// literal symlink target text for repos where the file is a symlink (e.g.
+/// tokio-rs/axum's README.md), since raw.githubusercontent.com doesn't
+/// resolve symlinks. Decoding the API's own `content` field sidesteps that.
+fn decode_base64_content(content: &str) -> Result<String, GitHubError> {
     let cleaned: String = content.chars().filter(|c| !c.is_whitespace()).collect();
 
     let bytes = STANDARD
         .decode(cleaned)
-        .map_err(|_| GitHubError::ParseFailed("Failed to decode the README content"))?;
+        .map_err(|_| GitHubError::ParseFailed("Failed to decode the file content"))?;
 
     String::from_utf8(bytes)
-        .map_err(|_| GitHubError::ParseFailed("README content was not valid UTF-8"))
+        .map_err(|_| GitHubError::ParseFailed("File content was not valid UTF-8"))
 }
 
 #[cfg(test)]
@@ -106,7 +163,7 @@ mod tests {
         // GitHub's API returns it.
         let wrapped = "IyBheHVtCgpIVFRQIHJv\ndXRpbmc=\n";
 
-        let decoded = decode_readme_content(wrapped).expect("should decode");
+        let decoded = decode_base64_content(wrapped).expect("should decode");
 
         assert_eq!(decoded, "# axum\n\nHTTP routing");
     }
@@ -119,7 +176,7 @@ mod tests {
         // the resolved file's bytes, unlike `download_url`.
         let content = "IyBheHVtCgpgYXh1bWAgaXMgYW4gSFRUUCByb3V0aW5n";
 
-        let decoded = decode_readme_content(content).expect("should decode");
+        let decoded = decode_base64_content(content).expect("should decode");
 
         assert!(decoded.starts_with("# axum"));
         assert_ne!(decoded, "axum/README.md");
@@ -127,7 +184,7 @@ mod tests {
 
     #[test]
     fn rejects_invalid_base64() {
-        let result = decode_readme_content("not valid base64!!!");
+        let result = decode_base64_content("not valid base64!!!");
 
         assert!(result.is_err());
     }

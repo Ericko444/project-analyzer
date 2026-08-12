@@ -51,8 +51,11 @@ pub struct GitHubRepositoryResponse {
     pub pushed_at: String,
 }
 
+/// Shape shared by GitHub's `/readme` endpoint and the generic
+/// `/contents/{path}` endpoint (used for CONTRIBUTING.md) — both return a
+/// base64-encoded `content` field alongside metadata this app doesn't need.
 #[derive(Debug, Deserialize)]
-pub struct GitHubReadmeResponse {
+pub struct GitHubContentResponse {
     pub content: String,
     pub encoding: String,
 }
