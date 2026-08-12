@@ -2,6 +2,7 @@ mod routes;
 mod handlers;
 mod github;
 mod db;
+mod llm;
 
 use axum::{routing::get, Json, Router};
 use serde::Serialize;
