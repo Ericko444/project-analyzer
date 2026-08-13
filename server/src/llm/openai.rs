@@ -114,6 +114,29 @@ fn parse_response(body: &str) -> Result<String, LlmError> {
 mod tests {
     use super::*;
 
+    /// Hits the real OpenAI API. Excluded from the default `cargo test` run
+    /// (and CI) per the spec's testing strategy -- run by hand with
+    /// `cargo test -p server --bin server llm::openai -- --ignored --nocapture`
+    /// after setting a real `OPENAI_API_KEY` (and optionally `OPENAI_MODEL`)
+    /// in `.env`.
+    #[tokio::test]
+    #[ignore = "hits the real OpenAI API -- see doc comment"]
+    async fn real_api_call_returns_a_narrative() {
+        dotenvy::dotenv().ok();
+        let client = OpenAiClient::from_env().expect("OPENAI_API_KEY must be set");
+
+        let readme = "# Example Project\n\nA small Rust CLI tool with a README, a CONTRIBUTING \
+            guide, and CI. Issues are triaged weekly; PRs need one approving review.";
+
+        let narrative = client
+            .assess_contribution(readme, None)
+            .await
+            .expect("real API call should succeed");
+
+        println!("--- OpenAI narrative ---\n{narrative}\n---");
+        assert!(!narrative.is_empty());
+    }
+
     #[test]
     fn parses_text_from_a_realistic_openai_response() {
         let body = r#"{
