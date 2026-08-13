@@ -9,7 +9,7 @@ use analyzer_core::{
     RepositoryPreviewResponse,
     RepositoryFetchResponse,
 };
-use crate::github::{GitHubClient, GitHubError};
+use crate::github::{GitHubApi, GitHubClient, GitHubError};
 
 type ApiError = (StatusCode, Json<ErrorResponse>);
 

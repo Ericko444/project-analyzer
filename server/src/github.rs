@@ -1,3 +1,4 @@
+use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use analyzer_core::{GitHubContentResponse, GitHubRepositoryResponse};
 
@@ -16,6 +17,27 @@ pub enum GitHubError {
     ParseFailed(&'static str),
 }
 
+/// GitHub repository/README/CONTRIBUTING lookups, behind a trait so
+/// `analyze_repository` (Task 11) can run against a mock in tests instead of
+/// hitting the real GitHub API. `Send + Sync` so a client can live behind
+/// `Arc<dyn GitHubApi>` in axum app state -- same shape as `llm::LlmClient`.
+#[async_trait]
+pub trait GitHubApi: Send + Sync {
+    async fn fetch_repository(
+        &self,
+        owner: &str,
+        name: &str,
+    ) -> Result<GitHubRepositoryResponse, GitHubError>;
+
+    async fn fetch_readme(&self, owner: &str, name: &str) -> Result<Option<String>, GitHubError>;
+
+    async fn fetch_contributing(
+        &self,
+        owner: &str,
+        name: &str,
+    ) -> Result<Option<String>, GitHubError>;
+}
+
 pub struct GitHubClient {
     http: reqwest::Client,
 }
@@ -27,7 +49,44 @@ impl GitHubClient {
         }
     }
 
-    pub async fn fetch_repository(
+    /// Fetches a single file via GitHub's generic `/contents/{path}`
+    /// endpoint. Returns `Ok(None)` for any non-success status (typically a
+    /// 404, meaning the file doesn't exist at this path) rather than
+    /// erroring, matching `fetch_readme`'s "missing is not a failure"
+    /// contract. Not part of `GitHubApi` -- it's an internal helper only
+    /// `fetch_contributing` needs.
+    async fn fetch_contents_file(
+        &self,
+        owner: &str,
+        name: &str,
+        path: &str,
+    ) -> Result<Option<String>, GitHubError> {
+        let url = format!("https://api.github.com/repos/{owner}/{name}/contents/{path}");
+
+        let response = self
+            .http
+            .get(url)
+            .header(reqwest::header::USER_AGENT, USER_AGENT)
+            .send()
+            .await
+            .map_err(|_| GitHubError::RequestFailed("Failed to fetch repository contents"))?;
+
+        if !response.status().is_success() {
+            return Ok(None);
+        }
+
+        let metadata = response
+            .json::<GitHubContentResponse>()
+            .await
+            .map_err(|_| GitHubError::ParseFailed("Failed to parse the contents response"))?;
+
+        decode_base64_content(&metadata.content).map(Some)
+    }
+}
+
+#[async_trait]
+impl GitHubApi for GitHubClient {
+    async fn fetch_repository(
         &self,
         owner: &str,
         name: &str,
@@ -58,11 +117,7 @@ impl GitHubClient {
 
     /// Returns `Ok(None)` when the repo has no README, rather than treating
     /// it as an error.
-    pub async fn fetch_readme(
-        &self,
-        owner: &str,
-        name: &str,
-    ) -> Result<Option<String>, GitHubError> {
+    async fn fetch_readme(&self, owner: &str, name: &str) -> Result<Option<String>, GitHubError> {
         let url = format!("https://api.github.com/repos/{owner}/{name}/readme");
 
         let response = self
@@ -88,7 +143,7 @@ impl GitHubClient {
     /// Tries each of `CONTRIBUTING_CANDIDATE_PATHS` in order, returning the
     /// first one found. Returns `Ok(None)` if none exist — a repo without a
     /// CONTRIBUTING file is a normal case, not an error.
-    pub async fn fetch_contributing(
+    async fn fetch_contributing(
         &self,
         owner: &str,
         name: &str,
@@ -100,39 +155,6 @@ impl GitHubClient {
         }
 
         Ok(None)
-    }
-
-    /// Fetches a single file via GitHub's generic `/contents/{path}`
-    /// endpoint. Returns `Ok(None)` for any non-success status (typically a
-    /// 404, meaning the file doesn't exist at this path) rather than
-    /// erroring, matching `fetch_readme`'s "missing is not a failure"
-    /// contract.
-    async fn fetch_contents_file(
-        &self,
-        owner: &str,
-        name: &str,
-        path: &str,
-    ) -> Result<Option<String>, GitHubError> {
-        let url = format!("https://api.github.com/repos/{owner}/{name}/contents/{path}");
-
-        let response = self
-            .http
-            .get(url)
-            .header(reqwest::header::USER_AGENT, USER_AGENT)
-            .send()
-            .await
-            .map_err(|_| GitHubError::RequestFailed("Failed to fetch repository contents"))?;
-
-        if !response.status().is_success() {
-            return Ok(None);
-        }
-
-        let metadata = response
-            .json::<GitHubContentResponse>()
-            .await
-            .map_err(|_| GitHubError::ParseFailed("Failed to parse the contents response"))?;
-
-        decode_base64_content(&metadata.content).map(Some)
     }
 }
 
