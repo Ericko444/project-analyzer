@@ -13,25 +13,20 @@ use crate::github::{GitHubClient, GitHubError};
 
 type ApiError = (StatusCode, Json<ErrorResponse>);
 
-pub async fn preview_repository(
-    Json(payload): Json<RepositoryUrlRequest>,
-) -> Result<Json<RepositoryPreviewResponse>, ApiError> {
-    let parsed_url = Url::parse(&payload.url)
-        .map_err(|_| bad_request("Invalid repository URL"))?;
+/// Parses `owner`/`name` out of a GitHub repository URL. Shared by every
+/// handler that accepts a `RepositoryUrlRequest` -- `preview_repository`,
+/// `fetch_repository`, and (Task 11) `analyze_repository` all need the exact
+/// same owner/name extraction, so this is the one place that logic lives.
+fn parse_owner_and_name(url: &str) -> Result<(String, String), ApiError> {
+    let parsed_url = Url::parse(url).map_err(|_| bad_request("Invalid repository URL"))?;
 
     if parsed_url.host_str() != Some("github.com") {
-        return Err(bad_request(
-            "Only GitHub repository URLs are supported",
-        ));
+        return Err(bad_request("Only GitHub repository URLs are supported"));
     }
 
     let segments: Vec<&str> = parsed_url
         .path_segments()
-        .map(|segments| {
-            segments
-                .filter(|segment| !segment.is_empty())
-                .collect()
-        })
+        .map(|segments| segments.filter(|segment| !segment.is_empty()).collect())
         .unwrap_or_default();
 
     if segments.len() < 2 {
@@ -41,12 +36,17 @@ pub async fn preview_repository(
     }
 
     let owner = segments[0].to_string();
-    let name = segments[1]
-        .trim_end_matches(".git")
-        .to_string();
+    let name = segments[1].trim_end_matches(".git").to_string();
 
-    let normalized_url =
-        format!("https://github.com/{owner}/{name}");
+    Ok((owner, name))
+}
+
+pub async fn preview_repository(
+    Json(payload): Json<RepositoryUrlRequest>,
+) -> Result<Json<RepositoryPreviewResponse>, ApiError> {
+    let (owner, name) = parse_owner_and_name(&payload.url)?;
+
+    let normalized_url = format!("https://github.com/{owner}/{name}");
 
     Ok(Json(RepositoryPreviewResponse {
         owner,
@@ -58,32 +58,8 @@ pub async fn preview_repository(
 pub async fn fetch_repository(
     Json(payload): Json<RepositoryUrlRequest>,
 ) -> Result<Json<RepositoryFetchResponse>, ApiError> {
-    let parsed_url = Url::parse(&payload.url)
-        .map_err(|_| bad_request("Invalid repository URL"))?;
-
-    if parsed_url.host_str() != Some("github.com") {
-        return Err(bad_request(
-            "Only GitHub repository URLs are supported",
-        ));
-    }
-
-    let segments: Vec<&str> = parsed_url
-        .path_segments()
-        .map(|segments| {
-            segments
-                .filter(|segment| !segment.is_empty())
-                .collect()
-        })
-        .unwrap_or_default();
-
-    if segments.len() < 2 {
-        return Err(bad_request(
-            "The URL must contain an owner and repository name",
-        ));
-    }
-
-    let owner = segments[0];
-    let name = segments[1].trim_end_matches(".git");
+    let (owner, name) = parse_owner_and_name(&payload.url)?;
+    let (owner, name) = (owner.as_str(), name.as_str());
 
     let client = GitHubClient::new();
 
@@ -158,4 +134,58 @@ fn bad_request(message: &str) -> ApiError {
             error: message.to_string(),
         }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_owner_and_name_from_a_plain_url() {
+        let (owner, name) = parse_owner_and_name("https://github.com/tokio-rs/axum").unwrap();
+
+        assert_eq!(owner, "tokio-rs");
+        assert_eq!(name, "axum");
+    }
+
+    #[test]
+    fn strips_a_trailing_git_suffix() {
+        let (owner, name) =
+            parse_owner_and_name("https://github.com/tokio-rs/axum.git").unwrap();
+
+        assert_eq!(name, "axum");
+    }
+
+    #[test]
+    fn ignores_a_trailing_slash_and_extra_path_segments() {
+        let (owner, name) =
+            parse_owner_and_name("https://github.com/tokio-rs/axum/tree/main").unwrap();
+
+        assert_eq!(owner, "tokio-rs");
+        assert_eq!(name, "axum");
+    }
+
+    #[test]
+    fn rejects_a_non_github_host() {
+        let result = parse_owner_and_name("https://gitlab.com/tokio-rs/axum");
+
+        let (status, _) = result.unwrap_err();
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn rejects_a_url_missing_the_repo_name() {
+        let result = parse_owner_and_name("https://github.com/tokio-rs");
+
+        let (status, _) = result.unwrap_err();
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn rejects_an_unparseable_url() {
+        let result = parse_owner_and_name("not a url");
+
+        let (status, _) = result.unwrap_err();
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
 }
