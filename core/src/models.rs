@@ -111,3 +111,38 @@ pub struct Score {
     pub popularity: u8,
     pub archived_capped: bool,
 }
+
+/// Response for `POST /api/repositories/analyze` (Task 11): repo metadata,
+/// the full score breakdown, and the LLM narrative, all as persisted. `score`
+/// is always present -- it's re-derived from the row's own raw metadata plus
+/// `analyzed_at` as the scoring clock (see `db::to_analysis_response`), not
+/// read from a stored breakdown, so a cache-hit response looks identical to
+/// the one returned the moment the row was first inserted.
+/// `contribution_assessment` stays `Option` to match the schema's nullable
+/// column honestly, even though Task 11's own write path always populates it.
+#[derive(Debug, Clone, Serialize)]
+pub struct RepositoryAnalysisResponse {
+    pub github_id: i64,
+    pub owner: String,
+    pub name: String,
+    pub full_name: String,
+    pub description: Option<String>,
+    pub stars: i64,
+    pub forks: i64,
+    pub open_issues: i64,
+    pub subscribers: i64,
+    pub language: Option<String>,
+    pub license: Option<String>,
+    pub archived: bool,
+    pub has_issues: bool,
+    pub url: String,
+    pub default_branch: String,
+    pub topics: Vec<String>,
+    pub github_created_at: DateTime<Utc>,
+    pub github_updated_at: DateTime<Utc>,
+    pub pushed_at: DateTime<Utc>,
+    pub readme: String,
+    pub score: Score,
+    pub contribution_assessment: Option<String>,
+    pub analyzed_at: DateTime<Utc>,
+}

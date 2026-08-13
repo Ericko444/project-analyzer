@@ -1,3 +1,4 @@
+use analyzer_core::{scoring, RepositoryAnalysisResponse, RepositorySnapshot};
 use chrono::{DateTime, Utc};
 use sqlx::postgres::{PgPool, PgPoolOptions};
 use uuid::Uuid;
@@ -127,6 +128,54 @@ pub async fn list_analyses(pool: &PgPool) -> Result<Vec<AnalysisRow>, sqlx::Erro
         .await
 }
 
+/// Maps a persisted row to the `POST /analyze` response shape. `score` isn't
+/// read from a stored column -- only `maintenance_score` (the total) is
+/// persisted, not the per-component breakdown -- it's re-derived from the
+/// row's own raw metadata via `scoring::score`, using `row.created_at` as the
+/// scoring clock. That reconstructs a breakdown identical to the one
+/// produced the moment this row was first inserted, deterministically, on
+/// every call, without a schema change and without "cached" responses
+/// drifting as wall-clock time passes (recency stays pinned to when the
+/// analysis actually happened, not to whenever it's re-read).
+pub fn to_analysis_response(row: AnalysisRow) -> RepositoryAnalysisResponse {
+    let snapshot = RepositorySnapshot {
+        pushed_at: row.pushed_at,
+        archived: row.archived,
+        has_issues: row.has_issues,
+        license_present: row.license.is_some(),
+        stars: row.stars,
+        forks: row.forks,
+        subscribers: row.subscribers,
+    };
+    let score = scoring::score(&snapshot, row.created_at);
+
+    RepositoryAnalysisResponse {
+        github_id: row.github_id,
+        owner: row.owner,
+        name: row.name,
+        full_name: row.full_name,
+        description: row.description,
+        stars: row.stars,
+        forks: row.forks,
+        open_issues: row.open_issues,
+        subscribers: row.subscribers,
+        language: row.language,
+        license: row.license,
+        archived: row.archived,
+        has_issues: row.has_issues,
+        url: row.url,
+        default_branch: row.default_branch,
+        topics: row.topics,
+        github_created_at: row.github_created_at,
+        github_updated_at: row.github_updated_at,
+        pushed_at: row.pushed_at,
+        readme: row.readme,
+        score,
+        contribution_assessment: row.contribution_assessment,
+        analyzed_at: row.created_at,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -157,6 +206,86 @@ mod tests {
             maintenance_score: None,
             contribution_assessment: None,
         }
+    }
+
+    fn sample_row(owner: &str, name: &str) -> AnalysisRow {
+        let now = Utc::now();
+        AnalysisRow {
+            id: Uuid::new_v4(),
+            github_id: 1,
+            owner: owner.to_string(),
+            name: name.to_string(),
+            full_name: format!("{owner}/{name}"),
+            description: Some("A test repo".to_string()),
+            stars: 10,
+            forks: 2,
+            open_issues: 1,
+            subscribers: 3,
+            language: Some("Rust".to_string()),
+            license: Some("MIT".to_string()),
+            archived: false,
+            has_issues: true,
+            url: format!("https://github.com/{owner}/{name}"),
+            default_branch: "main".to_string(),
+            topics: vec!["rust".to_string()],
+            github_created_at: now,
+            github_updated_at: now,
+            pushed_at: now,
+            readme: "# Test".to_string(),
+            maintenance_score: Some(42),
+            contribution_assessment: Some("Worth contributing.".to_string()),
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    #[test]
+    fn maps_a_row_to_the_analysis_response() {
+        let row = sample_row("octocat", "hello-world");
+
+        let response = to_analysis_response(row);
+
+        assert_eq!(response.owner, "octocat");
+        assert_eq!(response.full_name, "octocat/hello-world");
+        assert_eq!(
+            response.contribution_assessment.as_deref(),
+            Some("Worth contributing.")
+        );
+    }
+
+    #[test]
+    fn recomputes_the_score_breakdown_from_raw_metadata() {
+        let row = sample_row("octocat", "hello-world");
+        let expected = scoring::score(
+            &RepositorySnapshot {
+                pushed_at: row.pushed_at,
+                archived: row.archived,
+                has_issues: row.has_issues,
+                license_present: row.license.is_some(),
+                stars: row.stars,
+                forks: row.forks,
+                subscribers: row.subscribers,
+            },
+            row.created_at,
+        );
+
+        let response = to_analysis_response(row);
+
+        assert_eq!(response.score, expected);
+    }
+
+    #[test]
+    fn score_recomputation_is_pinned_to_analyzed_at_not_wall_clock() {
+        let mut row = sample_row("octocat", "hello-world");
+        // Pushed 100 days before this row was *created* -- the recency
+        // bucket should reflect that gap relative to `created_at`, not
+        // whenever this test happens to run.
+        row.created_at = Utc::now();
+        row.pushed_at = row.created_at - chrono::Duration::days(100);
+
+        let response = to_analysis_response(row);
+
+        assert_eq!(response.score.recency, 20); // the 91..=180-day bucket
     }
 
     #[sqlx::test(migrations = "./migrations")]
