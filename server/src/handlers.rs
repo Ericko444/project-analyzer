@@ -3,16 +3,20 @@ use axum::{
     http::StatusCode,
     Json,
 };
+use chrono::{DateTime, Utc};
 use url::Url;
 use analyzer_core::{
+    scoring,
     ErrorResponse,
     RepositoryAnalysisResponse,
+    RepositorySnapshot,
     RepositoryUrlRequest,
     RepositoryPreviewResponse,
     RepositoryFetchResponse,
 };
-use crate::db;
+use crate::db::{self, NewAnalysis};
 use crate::github::{GitHubApi, GitHubClient, GitHubError};
+use crate::llm::LlmError;
 use crate::state::AppState;
 
 type ApiError = (StatusCode, Json<ErrorResponse>);
@@ -110,8 +114,9 @@ pub async fn fetch_repository(
 /// `POST /api/repositories/analyze`. Serves a previously-analyzed repo
 /// straight from Postgres -- no GitHub or LLM call -- per the "serve
 /// cached, no re-fetch" default (see Architecture Decisions in
-/// docs/specs/project-analyzer.md). The cache-miss path (fetch + score +
-/// LLM narrative + persist) isn't implemented yet.
+/// docs/specs/project-analyzer.md). On a cache miss: fetch repo metadata +
+/// README + CONTRIBUTING.md from GitHub, compute the deterministic score,
+/// get the LLM narrative, persist, and return the freshly-inserted row.
 pub async fn analyze_repository(
     State(state): State<AppState>,
     Json(payload): Json<RepositoryUrlRequest>,
@@ -126,9 +131,87 @@ pub async fn analyze_repository(
         return Ok(Json(db::to_analysis_response(row)));
     }
 
-    Err(not_implemented(
-        "Analyzing a new repository isn't implemented yet",
-    ))
+    let repository = state
+        .github
+        .fetch_repository(&owner, &name)
+        .await
+        .map_err(github_error_to_api_error)?;
+
+    let readme = state
+        .github
+        .fetch_readme(&owner, &name)
+        .await
+        .map_err(github_error_to_api_error)?
+        .unwrap_or_default();
+
+    let contributing = state
+        .github
+        .fetch_contributing(&owner, &name)
+        .await
+        .map_err(github_error_to_api_error)?;
+
+    let pushed_at = parse_github_timestamp(&repository.pushed_at)?;
+    let github_created_at = parse_github_timestamp(&repository.created_at)?;
+    let github_updated_at = parse_github_timestamp(&repository.updated_at)?;
+    let license = repository.license.map(|license| license.spdx_id);
+
+    let snapshot = RepositorySnapshot {
+        pushed_at,
+        archived: repository.archived,
+        has_issues: repository.has_issues,
+        license_present: license.is_some(),
+        stars: repository.stargazers_count,
+        forks: repository.forks_count,
+        subscribers: repository.subscribers_count,
+    };
+    let score = scoring::score(&snapshot, Utc::now());
+
+    let narrative = state
+        .llm
+        .assess_contribution(&readme, contributing.as_deref())
+        .await
+        .map_err(llm_error_to_api_error)?;
+
+    let inserted = db::insert_analysis(
+        &state.pool,
+        NewAnalysis {
+            github_id: repository.id,
+            owner: repository.owner.login,
+            name: repository.name,
+            full_name: repository.full_name,
+            description: repository.description,
+            stars: repository.stargazers_count,
+            forks: repository.forks_count,
+            open_issues: repository.open_issues_count,
+            subscribers: repository.subscribers_count,
+            language: repository.language,
+            license,
+            archived: repository.archived,
+            has_issues: repository.has_issues,
+            url: repository.html_url,
+            default_branch: repository.default_branch,
+            topics: repository.topics,
+            github_created_at,
+            github_updated_at,
+            pushed_at,
+            readme,
+            maintenance_score: Some(score.total as i16),
+            contribution_assessment: Some(narrative),
+        },
+    )
+    .await
+    .map_err(db_error_to_api_error)?;
+
+    Ok(Json(db::to_analysis_response(inserted)))
+}
+
+/// GitHub's REST API returns timestamps as RFC 3339 strings (e.g.
+/// `"2024-01-01T00:00:00Z"`); the analyses table stores them as real
+/// `TIMESTAMPTZ` columns, so they need parsing before `insert_analysis`.
+fn parse_github_timestamp(value: &str) -> Result<DateTime<Utc>, ApiError> {
+    DateTime::parse_from_rfc3339(value)
+        .map(|parsed| parsed.with_timezone(&Utc))
+        .map_err(|_| external_service_error("GitHub returned an unparseable timestamp"))
 }
 
 fn external_service_error(message: &str) -> ApiError {
@@ -154,6 +237,24 @@ fn github_error_to_api_error(error: GitHubError) -> ApiError {
     }
 }
 
+fn llm_error_to_api_error(error: LlmError) -> ApiError {
+    match error {
+        // Shouldn't happen in practice -- main.rs constructs the LLM client
+        // at startup and fails fast on a bad config -- but AppState could in
+        // principle be built with a client that later returns these, so
+        // handle them rather than assume they're unreachable.
+        LlmError::MissingApiKey | LlmError::UnknownProvider(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ErrorResponse {
+                error: "LLM provider is misconfigured".to_string(),
+            }),
+        ),
+        LlmError::RequestFailed(message) | LlmError::ParseFailed(message) => {
+            external_service_error(message)
+        }
+    }
+}
+
 /// Never leaks the underlying `sqlx::Error` (may contain connection
 /// strings/query text) into the response body.
 fn db_error_to_api_error(_error: sqlx::Error) -> ApiError {
@@ -161,15 +262,6 @@ fn db_error_to_api_error(_error: sqlx::Error) -> ApiError {
         StatusCode::INTERNAL_SERVER_ERROR,
         Json(ErrorResponse {
             error: "Database error".to_string(),
-        }),
-    )
-}
-
-fn not_implemented(message: &str) -> ApiError {
-    (
-        StatusCode::NOT_IMPLEMENTED,
-        Json(ErrorResponse {
-            error: message.to_string(),
         }),
     )
 }
@@ -248,7 +340,7 @@ mod analyze_tests {
     use crate::db::NewAnalysis;
     use crate::llm::{LlmClient, LlmError};
     use crate::routes::repository_routes;
-    use analyzer_core::GitHubRepositoryResponse;
+    use analyzer_core::{GitHubLicense, GitHubOwner, GitHubRepositoryResponse};
     use async_trait::async_trait;
     use axum::body::{to_bytes, Body};
     use axum::http::Request;
@@ -366,11 +458,153 @@ mod analyze_tests {
         );
     }
 
+    struct StubGitHub;
+
+    #[async_trait]
+    impl GitHubApi for StubGitHub {
+        async fn fetch_repository(
+            &self,
+            owner: &str,
+            name: &str,
+        ) -> Result<GitHubRepositoryResponse, GitHubError> {
+            Ok(GitHubRepositoryResponse {
+                id: 42,
+                name: name.to_string(),
+                full_name: format!("{owner}/{name}"),
+                owner: GitHubOwner {
+                    login: owner.to_string(),
+                },
+                description: Some("A stub repo".to_string()),
+                stargazers_count: 100,
+                forks_count: 10,
+                open_issues_count: 5,
+                subscribers_count: 20,
+                language: Some("Rust".to_string()),
+                license: Some(GitHubLicense {
+                    spdx_id: "MIT".to_string(),
+                }),
+                archived: false,
+                has_issues: true,
+                html_url: format!("https://github.com/{owner}/{name}"),
+                default_branch: "main".to_string(),
+                topics: vec!["rust".to_string()],
+                created_at: "2020-01-01T00:00:00Z".to_string(),
+                updated_at: "2024-01-01T00:00:00Z".to_string(),
+                pushed_at: "2024-06-01T00:00:00Z".to_string(),
+            })
+        }
+
+        async fn fetch_readme(
+            &self,
+            _owner: &str,
+            _name: &str,
+        ) -> Result<Option<String>, GitHubError> {
+            Ok(Some("# Stub Readme".to_string()))
+        }
+
+        async fn fetch_contributing(
+            &self,
+            _owner: &str,
+            _name: &str,
+        ) -> Result<Option<String>, GitHubError> {
+            Ok(None)
+        }
+    }
+
+    struct StubLlm;
+
+    #[async_trait]
+    impl LlmClient for StubLlm {
+        async fn assess_contribution(
+            &self,
+            _readme: &str,
+            _contributing: Option<&str>,
+        ) -> Result<String, LlmError> {
+            Ok("Worth contributing to. Great docs.".to_string())
+        }
+    }
+
+    struct NotFoundGitHub;
+
+    #[async_trait]
+    impl GitHubApi for NotFoundGitHub {
+        async fn fetch_repository(
+            &self,
+            _owner: &str,
+            _name: &str,
+        ) -> Result<GitHubRepositoryResponse, GitHubError> {
+            Err(GitHubError::NotFound)
+        }
+
+        async fn fetch_readme(
+            &self,
+            _owner: &str,
+            _name: &str,
+        ) -> Result<Option<String>, GitHubError> {
+            panic!("fetch_readme should not run once fetch_repository already failed");
+        }
+
+        async fn fetch_contributing(
+            &self,
+            _owner: &str,
+            _name: &str,
+        ) -> Result<Option<String>, GitHubError> {
+            panic!("fetch_contributing should not run once fetch_repository already failed");
+        }
+    }
+
     #[sqlx::test(migrations = "./migrations")]
-    async fn returns_not_implemented_on_a_cache_miss(pool: PgPool) {
+    async fn analyzes_a_new_repository_fetches_scores_and_persists(pool: PgPool) {
+        let state = AppState {
+            pool: pool.clone(),
+            github: Arc::new(StubGitHub),
+            llm: Arc::new(StubLlm),
+        };
+
+        let app = repository_routes().with_state(state);
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/analyze")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"url":"https://github.com/octocat/hello-world"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let parsed: RepositoryAnalysisResponse = serde_json::from_slice(&body).unwrap();
+
+        assert_eq!(parsed.full_name, "octocat/hello-world");
+        assert_eq!(parsed.readme, "# Stub Readme");
+        assert_eq!(
+            parsed.contribution_assessment.as_deref(),
+            Some("Worth contributing to. Great docs.")
+        );
+        assert!(parsed.score.total > 0);
+
+        let persisted = db::get_analysis_by_owner_repo(&pool, "octocat", "hello-world")
+            .await
+            .unwrap()
+            .expect("row should be persisted after a cache miss");
+        assert_eq!(
+            persisted.contribution_assessment.as_deref(),
+            Some("Worth contributing to. Great docs.")
+        );
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn returns_404_when_the_github_repo_does_not_exist(pool: PgPool) {
         let state = AppState {
             pool,
-            github: Arc::new(PanicGitHub),
+            github: Arc::new(NotFoundGitHub),
             llm: Arc::new(PanicLlm),
         };
 
@@ -390,6 +624,6 @@ mod analyze_tests {
             .await
             .unwrap();
 
-        assert_eq!(response.status(), StatusCode::NOT_IMPLEMENTED);
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
 }
