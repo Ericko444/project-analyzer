@@ -1,15 +1,19 @@
 use axum::{
+    extract::State,
     http::StatusCode,
     Json,
 };
 use url::Url;
 use analyzer_core::{
     ErrorResponse,
+    RepositoryAnalysisResponse,
     RepositoryUrlRequest,
     RepositoryPreviewResponse,
     RepositoryFetchResponse,
 };
+use crate::db;
 use crate::github::{GitHubApi, GitHubClient, GitHubError};
+use crate::state::AppState;
 
 type ApiError = (StatusCode, Json<ErrorResponse>);
 
@@ -103,6 +107,30 @@ pub async fn fetch_repository(
     }))
 }
 
+/// `POST /api/repositories/analyze`. Serves a previously-analyzed repo
+/// straight from Postgres -- no GitHub or LLM call -- per the "serve
+/// cached, no re-fetch" default (see Architecture Decisions in
+/// docs/specs/project-analyzer.md). The cache-miss path (fetch + score +
+/// LLM narrative + persist) isn't implemented yet.
+pub async fn analyze_repository(
+    State(state): State<AppState>,
+    Json(payload): Json<RepositoryUrlRequest>,
+) -> Result<Json<RepositoryAnalysisResponse>, ApiError> {
+    let (owner, name) = parse_owner_and_name(&payload.url)?;
+
+    let existing = db::get_analysis_by_owner_repo(&state.pool, &owner, &name)
+        .await
+        .map_err(db_error_to_api_error)?;
+
+    if let Some(row) = existing {
+        return Ok(Json(db::to_analysis_response(row)));
+    }
+
+    Err(not_implemented(
+        "Analyzing a new repository isn't implemented yet",
+    ))
+}
+
 fn external_service_error(message: &str) -> ApiError {
     (
         StatusCode::BAD_GATEWAY,
@@ -126,6 +154,25 @@ fn github_error_to_api_error(error: GitHubError) -> ApiError {
     }
 }
 
+/// Never leaks the underlying `sqlx::Error` (may contain connection
+/// strings/query text) into the response body.
+fn db_error_to_api_error(_error: sqlx::Error) -> ApiError {
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(ErrorResponse {
+            error: "Database error".to_string(),
+        }),
+    )
+}
+
+fn not_implemented(message: &str) -> ApiError {
+    (
+        StatusCode::NOT_IMPLEMENTED,
+        Json(ErrorResponse {
+            error: message.to_string(),
+        }),
+    )
+}
 
 fn bad_request(message: &str) -> ApiError {
     (
@@ -187,5 +234,162 @@ mod tests {
 
         let (status, _) = result.unwrap_err();
         assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+}
+
+/// `analyze_repository`'s own tests, separate from `mod tests` above: these
+/// need a real Postgres (via `sqlx::test`) and a full axum app to exercise
+/// via `tower::ServiceExt::oneshot`, per the spec's testing strategy.
+/// `PanicGitHub`/`PanicLlm` assert cache-hit never touches either client --
+/// any call panics the test.
+#[cfg(test)]
+mod analyze_tests {
+    use super::*;
+    use crate::db::NewAnalysis;
+    use crate::llm::{LlmClient, LlmError};
+    use crate::routes::repository_routes;
+    use analyzer_core::GitHubRepositoryResponse;
+    use async_trait::async_trait;
+    use axum::body::{to_bytes, Body};
+    use axum::http::Request;
+    use sqlx::PgPool;
+    use std::sync::Arc;
+    use tower::ServiceExt;
+
+    struct PanicGitHub;
+
+    #[async_trait]
+    impl GitHubApi for PanicGitHub {
+        async fn fetch_repository(
+            &self,
+            _owner: &str,
+            _name: &str,
+        ) -> Result<GitHubRepositoryResponse, GitHubError> {
+            panic!("GitHub should not be called on a cache hit");
+        }
+
+        async fn fetch_readme(
+            &self,
+            _owner: &str,
+            _name: &str,
+        ) -> Result<Option<String>, GitHubError> {
+            panic!("GitHub should not be called on a cache hit");
+        }
+
+        async fn fetch_contributing(
+            &self,
+            _owner: &str,
+            _name: &str,
+        ) -> Result<Option<String>, GitHubError> {
+            panic!("GitHub should not be called on a cache hit");
+        }
+    }
+
+    struct PanicLlm;
+
+    #[async_trait]
+    impl LlmClient for PanicLlm {
+        async fn assess_contribution(
+            &self,
+            _readme: &str,
+            _contributing: Option<&str>,
+        ) -> Result<String, LlmError> {
+            panic!("LLM should not be called on a cache hit");
+        }
+    }
+
+    fn sample_new_analysis(owner: &str, name: &str) -> NewAnalysis {
+        let now = chrono::Utc::now();
+        NewAnalysis {
+            github_id: 1,
+            owner: owner.to_string(),
+            name: name.to_string(),
+            full_name: format!("{owner}/{name}"),
+            description: Some("A test repo".to_string()),
+            stars: 10,
+            forks: 2,
+            open_issues: 1,
+            subscribers: 3,
+            language: Some("Rust".to_string()),
+            license: Some("MIT".to_string()),
+            archived: false,
+            has_issues: true,
+            url: format!("https://github.com/{owner}/{name}"),
+            default_branch: "main".to_string(),
+            topics: vec!["rust".to_string()],
+            github_created_at: now,
+            github_updated_at: now,
+            pushed_at: now,
+            readme: "# Test".to_string(),
+            maintenance_score: Some(75),
+            contribution_assessment: Some("Worth contributing to.".to_string()),
+        }
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn returns_cached_analysis_without_calling_github_or_llm(pool: PgPool) {
+        db::insert_analysis(&pool, sample_new_analysis("octocat", "hello-world"))
+            .await
+            .expect("seed insert should succeed");
+
+        let state = AppState {
+            pool,
+            github: Arc::new(PanicGitHub),
+            llm: Arc::new(PanicLlm),
+        };
+
+        let app = repository_routes().with_state(state);
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/analyze")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"url":"https://github.com/octocat/hello-world"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let parsed: RepositoryAnalysisResponse = serde_json::from_slice(&body).unwrap();
+
+        assert_eq!(parsed.full_name, "octocat/hello-world");
+        assert_eq!(
+            parsed.contribution_assessment.as_deref(),
+            Some("Worth contributing to.")
+        );
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn returns_not_implemented_on_a_cache_miss(pool: PgPool) {
+        let state = AppState {
+            pool,
+            github: Arc::new(PanicGitHub),
+            llm: Arc::new(PanicLlm),
+        };
+
+        let app = repository_routes().with_state(state);
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/analyze")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"url":"https://github.com/nobody/nothing"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::NOT_IMPLEMENTED);
     }
 }

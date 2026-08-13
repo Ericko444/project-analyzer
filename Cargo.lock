@@ -1733,6 +1733,7 @@ dependencies = [
  "serde_json",
  "sqlx",
  "tokio",
+ "tower",
  "url",
  "uuid",
 ]

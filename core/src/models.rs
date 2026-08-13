@@ -102,7 +102,7 @@ pub struct RepositorySnapshot {
 /// Output of `scoring::score`. Keeps the per-component breakdown alongside
 /// `total` so callers (API responses, tests) can show why a repo scored the
 /// way it did, not just the final number.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Score {
     pub total: u8,
     pub recency: u8,
@@ -120,7 +120,7 @@ pub struct Score {
 /// the one returned the moment the row was first inserted.
 /// `contribution_assessment` stays `Option` to match the schema's nullable
 /// column honestly, even though Task 11's own write path always populates it.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RepositoryAnalysisResponse {
     pub github_id: i64,
     pub owner: String,
