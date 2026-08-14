@@ -1,5 +1,5 @@
 use axum::{
-    extract::State,
+    extract::{Path, State},
     http::StatusCode,
     Json,
 };
@@ -217,6 +217,30 @@ pub async fn list_repositories(
         .map_err(db_error_to_api_error)?;
 
     Ok(Json(rows.into_iter().map(db::to_summary_response).collect()))
+}
+
+/// `GET /api/repositories/{owner}/{name}`. Returns the full persisted
+/// analysis for one repo -- same shape `POST /analyze` returns -- or a 404
+/// if that repo has never been analyzed.
+pub async fn get_repository_detail(
+    State(state): State<AppState>,
+    Path((owner, name)): Path<(String, String)>,
+) -> Result<Json<RepositoryAnalysisResponse>, ApiError> {
+    let row = db::get_analysis_by_owner_repo(&state.pool, &owner, &name)
+        .await
+        .map_err(db_error_to_api_error)?
+        .ok_or_else(|| not_found("Repository has not been analyzed"))?;
+
+    Ok(Json(db::to_analysis_response(row)))
+}
+
+fn not_found(message: &str) -> ApiError {
+    (
+        StatusCode::NOT_FOUND,
+        Json(ErrorResponse {
+            error: message.to_string(),
+        }),
+    )
 }
 
 /// GitHub's REST API returns timestamps as RFC 3339 strings (e.g.
@@ -684,6 +708,68 @@ mod analyze_tests {
             serde_json::from_slice(&body).unwrap();
 
         assert!(parsed.is_empty());
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn returns_the_full_record_for_a_known_repo(pool: PgPool) {
+        db::insert_analysis(&pool, sample_new_analysis("octocat", "hello-world"))
+            .await
+            .expect("seed insert should succeed");
+
+        let state = AppState {
+            pool,
+            github: Arc::new(PanicGitHub),
+            llm: Arc::new(PanicLlm),
+        };
+
+        let app = repository_routes().with_state(state);
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/octocat/hello-world")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let parsed: RepositoryAnalysisResponse = serde_json::from_slice(&body).unwrap();
+
+        assert_eq!(parsed.full_name, "octocat/hello-world");
+        assert_eq!(parsed.readme, "# Test");
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn returns_404_for_an_unknown_repo_in_the_detail_endpoint(pool: PgPool) {
+        let state = AppState {
+            pool,
+            github: Arc::new(PanicGitHub),
+            llm: Arc::new(PanicLlm),
+        };
+
+        let app = repository_routes().with_state(state);
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/nobody/nothing")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(parsed["error"].as_str().is_some_and(|error| !error.is_empty()));
     }
 
     #[sqlx::test(migrations = "./migrations")]
