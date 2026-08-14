@@ -120,6 +120,37 @@ pub struct Score {
 /// the one returned the moment the row was first inserted.
 /// `contribution_assessment` stays `Option` to match the schema's nullable
 /// column honestly, even though Task 11's own write path always populates it.
+/// Response for `GET /api/repositories` (Task 12): one entry per persisted
+/// analysis, most recent first. Same shape as `RepositoryAnalysisResponse`
+/// minus `readme` -- a feed list renders many of these at once, and the raw
+/// README text (often many KB of markdown) isn't needed until the reader
+/// drills into a single repo's detail view.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RepositorySummaryResponse {
+    pub github_id: i64,
+    pub owner: String,
+    pub name: String,
+    pub full_name: String,
+    pub description: Option<String>,
+    pub stars: i64,
+    pub forks: i64,
+    pub open_issues: i64,
+    pub subscribers: i64,
+    pub language: Option<String>,
+    pub license: Option<String>,
+    pub archived: bool,
+    pub has_issues: bool,
+    pub url: String,
+    pub default_branch: String,
+    pub topics: Vec<String>,
+    pub github_created_at: DateTime<Utc>,
+    pub github_updated_at: DateTime<Utc>,
+    pub pushed_at: DateTime<Utc>,
+    pub score: Score,
+    pub contribution_assessment: Option<String>,
+    pub analyzed_at: DateTime<Utc>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RepositoryAnalysisResponse {
     pub github_id: i64,

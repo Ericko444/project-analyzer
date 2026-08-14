@@ -10,6 +10,7 @@ use analyzer_core::{
     ErrorResponse,
     RepositoryAnalysisResponse,
     RepositorySnapshot,
+    RepositorySummaryResponse,
     RepositoryUrlRequest,
     RepositoryPreviewResponse,
     RepositoryFetchResponse,
@@ -203,6 +204,19 @@ pub async fn analyze_repository(
     .map_err(db_error_to_api_error)?;
 
     Ok(Json(db::to_analysis_response(inserted)))
+}
+
+/// `GET /api/repositories`. Lists every persisted analysis, most recent
+/// first, as summary records (no `readme`) for a feed list view. An empty
+/// table returns an empty array, not an error.
+pub async fn list_repositories(
+    State(state): State<AppState>,
+) -> Result<Json<Vec<RepositorySummaryResponse>>, ApiError> {
+    let rows = db::list_analyses(&state.pool)
+        .await
+        .map_err(db_error_to_api_error)?;
+
+    Ok(Json(rows.into_iter().map(db::to_summary_response).collect()))
 }
 
 /// GitHub's REST API returns timestamps as RFC 3339 strings (e.g.
@@ -598,6 +612,78 @@ mod analyze_tests {
             persisted.contribution_assessment.as_deref(),
             Some("Worth contributing to. Great docs.")
         );
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn lists_persisted_analyses_most_recent_first_without_readme(pool: PgPool) {
+        db::insert_analysis(&pool, sample_new_analysis("owner-a", "repo-a"))
+            .await
+            .expect("seed insert should succeed");
+        db::insert_analysis(&pool, sample_new_analysis("owner-b", "repo-b"))
+            .await
+            .expect("seed insert should succeed");
+
+        let state = AppState {
+            pool,
+            github: Arc::new(PanicGitHub),
+            llm: Arc::new(PanicLlm),
+        };
+
+        let app = repository_routes().with_state(state);
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let parsed: Vec<analyzer_core::RepositorySummaryResponse> =
+            serde_json::from_slice(&body).unwrap();
+
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].full_name, "owner-b/repo-b");
+        assert_eq!(parsed[1].full_name, "owner-a/repo-a");
+
+        let raw: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(raw[0].get("readme").is_none());
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn empty_database_returns_an_empty_feed(pool: PgPool) {
+        let state = AppState {
+            pool,
+            github: Arc::new(PanicGitHub),
+            llm: Arc::new(PanicLlm),
+        };
+
+        let app = repository_routes().with_state(state);
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let parsed: Vec<analyzer_core::RepositorySummaryResponse> =
+            serde_json::from_slice(&body).unwrap();
+
+        assert!(parsed.is_empty());
     }
 
     #[sqlx::test(migrations = "./migrations")]

@@ -1,4 +1,6 @@
-use analyzer_core::{scoring, RepositoryAnalysisResponse, RepositorySnapshot};
+use analyzer_core::{
+    scoring, RepositoryAnalysisResponse, RepositorySnapshot, RepositorySummaryResponse,
+};
 use chrono::{DateTime, Utc};
 use sqlx::postgres::{PgPool, PgPoolOptions};
 use uuid::Uuid;
@@ -176,6 +178,47 @@ pub fn to_analysis_response(row: AnalysisRow) -> RepositoryAnalysisResponse {
     }
 }
 
+/// Maps a persisted row to the `GET /repositories` feed shape -- same
+/// score-recomputation logic as `to_analysis_response`, just without the
+/// `readme` field a feed list doesn't need.
+pub fn to_summary_response(row: AnalysisRow) -> RepositorySummaryResponse {
+    let snapshot = RepositorySnapshot {
+        pushed_at: row.pushed_at,
+        archived: row.archived,
+        has_issues: row.has_issues,
+        license_present: row.license.is_some(),
+        stars: row.stars,
+        forks: row.forks,
+        subscribers: row.subscribers,
+    };
+    let score = scoring::score(&snapshot, row.created_at);
+
+    RepositorySummaryResponse {
+        github_id: row.github_id,
+        owner: row.owner,
+        name: row.name,
+        full_name: row.full_name,
+        description: row.description,
+        stars: row.stars,
+        forks: row.forks,
+        open_issues: row.open_issues,
+        subscribers: row.subscribers,
+        language: row.language,
+        license: row.license,
+        archived: row.archived,
+        has_issues: row.has_issues,
+        url: row.url,
+        default_branch: row.default_branch,
+        topics: row.topics,
+        github_created_at: row.github_created_at,
+        github_updated_at: row.github_updated_at,
+        pushed_at: row.pushed_at,
+        score,
+        contribution_assessment: row.contribution_assessment,
+        analyzed_at: row.created_at,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -286,6 +329,20 @@ mod tests {
         let response = to_analysis_response(row);
 
         assert_eq!(response.score.recency, 20); // the 91..=180-day bucket
+    }
+
+    #[test]
+    fn maps_a_row_to_the_summary_response_without_readme() {
+        let row = sample_row("octocat", "hello-world");
+
+        let response = to_summary_response(row);
+
+        assert_eq!(response.owner, "octocat");
+        assert_eq!(response.full_name, "octocat/hello-world");
+        assert_eq!(
+            response.contribution_assessment.as_deref(),
+            Some("Worth contributing.")
+        );
     }
 
     #[sqlx::test(migrations = "./migrations")]
