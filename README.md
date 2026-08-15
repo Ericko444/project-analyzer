@@ -2,6 +2,25 @@
 
 ## Run it
 
+1. Copy the root env file and fill in an LLM API key:
+
+   ```sh
+   cp .env.example .env
+   ```
+
+2. Bring up the whole stack — Postgres, backend, frontend:
+
+   ```sh
+   docker compose up -d --build
+   ```
+
+   Frontend: `http://localhost:3000`. Backend: `http://localhost:8080`.
+   Migrations run automatically on backend startup — no manual step.
+
+## Local development without Docker
+
+For faster iteration than a full container rebuild:
+
 1. Start Postgres:
 
    ```sh
@@ -15,21 +34,16 @@
    cp web/.env.example web/.env
    ```
 
-3. Run migrations:
-
-   ```sh
-   DATABASE_URL=postgres://analyzer:analyzer@localhost:5432/analyzer sqlx migrate run --source server/migrations
-   ```
-
-4. Start the backend (from the repo root, so it picks up `.env`):
+3. Start the backend (from the repo root, so it picks up `.env`):
 
    ```sh
    cargo run -p server
    ```
 
-   Serves on `http://localhost:3000`.
+   Serves on `http://localhost:3000` and runs its own migrations on
+   startup.
 
-5. Start the frontend:
+4. Start the frontend:
 
    ```sh
    cd web
