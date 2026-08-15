@@ -35,3 +35,7 @@ export interface RepositoryAnalysis {
   contribution_assessment: string | null;
   analyzed_at: string;
 }
+
+// Mirrors server's RepositorySummaryResponse -- same shape as
+// RepositoryAnalysis minus `readme`, returned by GET /api/repositories.
+export type RepositorySummary = Omit<RepositoryAnalysis, "readme">;
