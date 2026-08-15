@@ -123,7 +123,7 @@ pub struct Score {
 /// Response for `GET /api/repositories` (Task 12): one entry per persisted
 /// analysis, most recent first. Same shape as `RepositoryAnalysisResponse`
 /// minus `readme` -- a feed list renders many of these at once, and the raw
-/// README text (often many KB of markdown) isn't needed until the reader
+/// README text (often many KB of Markdown) isn't needed until the reader
 /// drills into a single repo's detail view.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RepositorySummaryResponse {
