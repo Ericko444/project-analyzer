@@ -39,4 +39,4 @@
 
    Serves on `http://localhost:3000` by default — if the backend is already
    using that port, run `npm run dev -- -p 3001` instead and set
-   `NEXT_PUBLIC_API_BASE_URL` in `web/.env` accordingly.
+   `API_BASE_URL` in `web/.env` accordingly.
