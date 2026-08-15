@@ -45,6 +45,11 @@ async fn main() {
         .await
         .expect("Failed to connect to Postgres");
 
+    sqlx::migrate!()
+        .run(&pool)
+        .await
+        .expect("Failed to run database migrations");
+
     let state = AppState {
         pool,
         github: Arc::new(GitHubClient::new()),
